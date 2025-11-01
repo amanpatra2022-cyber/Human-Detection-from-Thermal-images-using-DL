@@ -1,0 +1,172 @@
+import os
+import argparse
+from pathlib import Path
+from PIL import Image
+import csv
+import time
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, Dataset
+from torchvision import transforms
+from tqdm import tqdm
+import numpy as np
+
+def pil_to_rgb(img):
+    if isinstance(img, Image.Image):
+        return img.convert("RGB")
+    return img
+
+class SingleClassImageFolder(Dataset):
+    def __init__(self, folder, transform=None):
+        self.folder = Path(folder)
+        self.paths = sorted([p for p in self.folder.glob('**/*') if p.suffix.lower() in ['.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff']])
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, idx):
+        p = self.paths[idx]
+        img = Image.open(p)
+        img = pil_to_rgb(img)
+        if self.transform:
+            img = self.transform(img)
+        return img, str(p)
+
+class ConvAutoencoder(nn.Module):
+    def __init__(self, latent_dim=256):
+        super().__init__()
+        self.enc = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(64, 128, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(128, 256, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Flatten(),
+        )
+        self._flattened_size = 256 * 14 * 14
+        self.fc_enc = nn.Linear(self._flattened_size, latent_dim)
+        self.fc_dec = nn.Linear(latent_dim, self._flattened_size)
+        self.dec = nn.Sequential(
+            nn.Unflatten(1, (256, 14, 14)),
+            nn.ConvTranspose2d(256, 128, kernel_size=3, stride=2, padding=1, output_padding=1),
+            nn.ReLU(inplace=True),
+            nn.ConvTranspose2d(128, 64, kernel_size=3, stride=2, padding=1, output_padding=1),
+            nn.ReLU(inplace=True),
+            nn.ConvTranspose2d(64, 32, kernel_size=3, stride=2, padding=1, output_padding=1),
+            nn.ReLU(inplace=True),
+            nn.ConvTranspose2d(32, 3, kernel_size=3, stride=2, padding=1, output_padding=1),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x):
+        x_enc = self.enc(x)
+        z = self.fc_enc(x_enc)
+        x_dec = self.fc_dec(z)
+        out = self.dec(x_dec)
+        return out, z
+
+def main():
+    parser = argparse.ArgumentParser(description="Train a one-class autoencoder on Man thermal images")
+    parser.add_argument('--train_dir', type=str, default=r'D:\\Thermal Image dataset for object classification\\Thermal Image dataset for object classification\\Dataset\\SeekThermal\\Train\\Man', help='Training folder path')
+    parser.add_argument('--test_dir', type=str, default=r'D:\\Thermal Image dataset for object classification\\Thermal Image dataset for object classification\\Dataset\\SeekThermal\\Test\\man', help='Testing folder path')
+    parser.add_argument('--output_dir', type=str, default='./output', help='Where to save model and outputs')
+    parser.add_argument('--img_size', type=int, default=224)
+    parser.add_argument('--batch_size', type=int, default=32)
+    parser.add_argument('--epochs', type=int, default=30)
+    parser.add_argument('--lr', type=float, default=1e-3)
+    parser.add_argument('--latent_dim', type=int, default=256)
+    parser.add_argument('--num_workers', type=int, default=0)
+    args = parser.parse_args([])
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print('Using device:', device)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    train_transform = transforms.Compose([
+        transforms.Lambda(pil_to_rgb),
+        transforms.Resize((args.img_size, args.img_size)),
+        transforms.RandomHorizontalFlip(),
+        transforms.ToTensor(),
+    ])
+
+    test_transform = transforms.Compose([
+        transforms.Lambda(pil_to_rgb),
+        transforms.Resize((args.img_size, args.img_size)),
+        transforms.ToTensor(),
+    ])
+
+    train_ds = SingleClassImageFolder(args.train_dir, transform=train_transform)
+    test_ds = SingleClassImageFolder(args.test_dir, transform=test_transform)
+
+    print('Train samples:', len(train_ds))
+    print('Test samples:', len(test_ds))
+
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=torch.cuda.is_available())
+    test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=torch.cuda.is_available())
+
+    model = ConvAutoencoder(latent_dim=args.latent_dim).to(device)
+    criterion = nn.MSELoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
+
+    best_loss = float('inf')
+    for epoch in range(args.epochs):
+        model.train()
+        running_loss = 0.0
+        for imgs, _ in tqdm(train_loader, desc=f'Train Epoch {epoch+1}/{args.epochs}'):
+            imgs = imgs.to(device)
+            recon, _ = model(imgs)
+            loss = criterion(recon, imgs)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item() * imgs.size(0)
+        epoch_loss = running_loss / len(train_loader.dataset)
+        print(f'Epoch {epoch+1} train loss: {epoch_loss:.6f}')
+        scheduler.step(epoch_loss)
+
+        if epoch_loss < best_loss:
+            best_loss = epoch_loss
+            torch.save({'model_state_dict': model.state_dict(), 'args': vars(args)}, os.path.join(args.output_dir, 'best_autoenc.pth'))
+            print('Saved best autoencoder')
+
+    ckpt = torch.load(os.path.join(args.output_dir, 'best_autoenc.pth'), map_location=device)
+    model.load_state_dict(ckpt['model_state_dict'])
+    model.eval()
+
+    train_errors = []
+    with torch.no_grad():
+        for imgs, _ in tqdm(train_loader, desc='Compute train errors'):
+            imgs = imgs.to(device)
+            recon, _ = model(imgs)
+            batch_errors = torch.mean((recon - imgs) ** 2, dim=[1,2,3]).cpu().numpy()
+            train_errors.extend(batch_errors.tolist())
+    train_errors = np.array(train_errors)
+    mu, sigma = train_errors.mean(), train_errors.std()
+    thresh = float(mu + 3.0 * sigma)
+    print(f'Train reconstruction MSE mean={mu:.6e} std={sigma:.6e} -> threshold={thresh:.6e}')
+
+    csv_out = os.path.join(args.output_dir, 'test_reconstruction_errors.csv')
+    with open(csv_out, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['filepath', 'reconstruction_mse', 'is_man_by_threshold'])
+        with torch.no_grad():
+            for imgs, paths in tqdm(test_loader, desc='Test reconstruction'):
+                imgs = imgs.to(device)
+                recon, _ = model(imgs)
+                batch_errors = torch.mean((recon - imgs) ** 2, dim=[1,2,3]).cpu().numpy()
+                for p, e in zip(paths, batch_errors):
+                    is_man = int(e <= thresh)
+                    writer.writerow([p, f'{e:.6e}', is_man])
+
+    print('Saved test reconstruction errors to', csv_out)
+    print('Model saved to', os.path.join(args.output_dir, 'best_autoenc.pth'))
+
+if __name__ == '__main__':
+    main()
